@@ -52,29 +52,7 @@ async fn main() -> Result<()> {
         );
     }
 
-    // Build one backend instance per unique backend name.
-    let mut backends: HashMap<String, Box<dyn backend::Backend>> = HashMap::new();
-    for rule in &config.rules {
-        for addr in rule.device_spec.addresses() {
-            let backend_name = addr.split_once('/').expect("validated").0;
-            if !backends.contains_key(backend_name) {
-                backends.insert(
-                    backend_name.to_string(),
-                    backend::create(backend_name, &config)?,
-                );
-            }
-        }
-    }
-
-    for rule in &config.rules {
-        for addr in rule.device_spec.addresses() {
-            let (backend_name, device_id) = addr.split_once('/').expect("validated");
-            if let Err(e) = backends[backend_name].validate_device(device_id) {
-                eprintln!("{e}");
-                return Err(e);
-            }
-        }
-    }
+    let backends = build_backends(&config)?;
 
     for backend in backends.values() {
         backend.startup()?;
@@ -163,6 +141,34 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn build_backends(config: &Config) -> Result<HashMap<String, Box<dyn backend::Backend>>> {
+    // Build one backend instance per unique backend name.
+    let mut backends: HashMap<String, Box<dyn backend::Backend>> = HashMap::new();
+    for rule in &config.rules {
+        for addr in rule.device_spec.addresses() {
+            let backend_name = addr.split_once('/').expect("validated").0;
+            if !backends.contains_key(backend_name) {
+                backends.insert(
+                    backend_name.to_string(),
+                    backend::create(backend_name, config)?,
+                );
+            }
+        }
+    }
+
+    for rule in &config.rules {
+        for addr in rule.device_spec.addresses() {
+            let (backend_name, device_id) = addr.split_once('/').expect("validated");
+            if let Err(e) = backends[backend_name].validate_device(device_id) {
+                eprintln!("{e}");
+                return Err(e);
+            }
+        }
+    }
+
+    Ok(backends)
 }
 
 fn dispatch_rule(
@@ -284,6 +290,46 @@ mod tests {
     }
 
     #[test]
+    fn build_backends_validates_every_group_address() {
+        let config = |address| {
+            serde_yaml::from_str::<Config>(&format!(
+                "broker: {{host: localhost}}
+topics: []
+rules:
+  - filter: {{}}
+    gesture: {{name: pulse_short}}
+    devices:
+      - all: [buttplug/any, {address}]
+"
+            ))
+            .unwrap()
+        };
+
+        let valid = config("buttplug/all/hardware/1");
+        valid.validate().unwrap();
+        let backends = build_backends(&valid).unwrap();
+        assert_eq!(backends.len(), 1);
+        assert!(backends.contains_key("buttplug"));
+
+        let invalid = config("buttplug/all/hardware/no");
+        let error = build_backends(&invalid).err().expect("invalid selector");
+        assert!(error.to_string().contains("invalid actuator position"));
+    }
+
+    #[test]
+    fn dispatch_rejects_events_outside_the_configured_channels() {
+        let backends: HashMap<String, Box<dyn backend::Backend>> =
+            HashMap::from([("stdout".to_owned(), Box::new(backend::StdoutBackend) as _)]);
+        let error = dispatch_rule(
+            &backends,
+            &["stdout/0".into()],
+            &[gestures::Event::new(50, 1.0, 1)],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("resolved 1 channel(s)"));
+    }
+
+    #[test]
     fn grouped_devices_receive_the_same_channel_events() {
         let backend = RecordingBackend::default();
         let handle = backend.clone();
@@ -296,6 +342,7 @@ mod tests {
 - all:
   - buttplug/Edge/0
   - buttplug/Edge/1
+  - buttplug/Edge/0
 - buttplug/Simulated%20Device/0
 "#,
         )

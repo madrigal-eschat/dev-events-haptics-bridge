@@ -302,6 +302,16 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn rejects_empty_device_groups() {
+        let mut rule = rule("buttplug/any", "pulse_short", 1.0, 1.0);
+        rule.device_spec = DeviceSpec::Many {
+            devices: vec![DeviceChannel::All { all: vec![] }],
+        };
+        let error = cfg(vec![rule]).validate().unwrap_err();
+        assert!(error.to_string().contains("empty device group"));
+    }
+
+    #[test]
     fn grouped_devices_count_as_one_gesture_channel() {
         let rule: Rule = serde_yaml::from_str(
             r#"

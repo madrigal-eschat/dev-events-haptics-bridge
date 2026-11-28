@@ -1134,7 +1134,7 @@ fn hex_digit(value: u8) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use buttplug_core::message::OutputCommand;
+    use buttplug_core::message::{OutputCommand, OutputValue};
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, mpsc as std_mpsc};
     use std::time::Duration;
@@ -1209,6 +1209,15 @@ mod tests {
             backend.list_devices().unwrap(),
             DeviceList::Anything
         ));
+    }
+
+    #[test]
+    fn target_resolution_rejects_invalid_explicit_addresses() {
+        let backend = ButtplugBackend::new(ButtplugConfig::default());
+        let error = backend
+            .resolve_device_targets(&["Edge/no".into()])
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid actuator index"));
     }
 
     #[test]
@@ -1677,6 +1686,10 @@ mod tests {
         assert_eq!(telemetry.dropped_unknown_device, 0);
     }
 
+    fn vibrate_output(value: i32) -> OutputCommand {
+        OutputCommand::Vibrate(OutputValue::new(value))
+    }
+
     #[tokio::test]
     async fn plays_all_builtin_gestures_through_mock_server() {
         let mut server = buttplug_mock_server::start().await;
@@ -1785,22 +1798,19 @@ mod tests {
                     .await
                     .expect("grouped crossfade should reach all three actuators")
                     .expect("output_cmds channel should not close");
-            let OutputCommand::Vibrate(value) = output else {
-                panic!("expected crossfade vibration, got {output:?}");
-            };
             steps_by_actuator
                 .entry((device, feature))
                 .or_default()
-                .push(value.value());
+                .push(output);
         }
-        let magnitudes = |channel| {
+        let commands = |channel| {
             crossfade
                 .iter()
                 .filter(move |event| event.device == channel)
-                .map(|event| (f64::from(event.magnitude) * 20.0).ceil() as i32)
+                .map(|event| vibrate_output((f64::from(event.magnitude) * 20.0).ceil() as i32))
         };
-        let first_channel: Vec<_> = magnitudes(0).collect();
-        let second_channel: Vec<_> = magnitudes(1).chain([0]).collect();
+        let first_channel: Vec<_> = commands(0).collect();
+        let second_channel: Vec<_> = commands(1).chain([vibrate_output(0)]).collect();
         assert_eq!(steps_by_actuator[&(0, 0)], first_channel);
         assert_eq!(steps_by_actuator[&(0, 1)], first_channel);
         assert_eq!(steps_by_actuator[&(1, 0)], second_channel);
