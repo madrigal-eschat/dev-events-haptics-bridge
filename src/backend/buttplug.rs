@@ -69,6 +69,7 @@ struct GestureJob {
 #[derive(Debug, Clone, Default)]
 struct DeviceInfo {
     device_index: u32,
+    name: String,
     actuators: Vec<Actuator>,
 }
 
@@ -239,8 +240,16 @@ impl ButtplugBackend {
                 kind,
             })
             .collect();
+        let name = lookups
+            .iter()
+            .find_map(|lookup| match lookup {
+                DeviceLookup::ByName(name) => Some(name.clone()),
+                DeviceLookup::ByIndex(_) => None,
+            })
+            .unwrap_or_default();
         let device = Arc::new(DeviceInfo {
             device_index,
+            name,
             actuators,
         });
         let mut cache = self.device_cache.lock().unwrap();
@@ -296,7 +305,10 @@ impl Backend for ButtplugBackend {
     }
 
     fn validate_device(&self, device_id: &str) -> Result<()> {
-        parse_device_id(device_id).map(|_| ())
+        if parse_selector(device_id)?.is_none() {
+            parse_device_id(device_id)?;
+        }
+        Ok(())
     }
 
     fn list_devices(&self) -> Result<DeviceList> {
@@ -304,74 +316,27 @@ impl Backend for ButtplugBackend {
     }
 
     fn resolve_device_ids(&self, device_ids: &[String]) -> Result<Vec<String>> {
-        let parsed: Vec<(String, DeviceLookup, Option<u32>)> = device_ids
-            .iter()
-            .map(|device_id| {
-                parse_device_id(device_id)
-                    .map(|(lookup, actuator)| (device_id.clone(), lookup, actuator))
-            })
-            .collect::<Result<_>>()?;
+        resolve_explicit_device_ids(&self.device_cache.lock().unwrap(), device_ids)
+    }
 
+    fn resolve_device_targets(&self, device_ids: &[String]) -> Result<Vec<Vec<String>>> {
         let cache = self.device_cache.lock().unwrap();
-        let mut selected: HashMap<DeviceLookup, HashSet<Actuator>> = HashMap::new();
-
-        for (_, lookup, actuator) in &parsed {
-            if let Some(actuator) = actuator
-                && let Some(device) = cache.get(lookup)
-                && let Some(device_actuator) = device
-                    .actuators
-                    .iter()
-                    .copied()
-                    .find(|device_actuator| device_actuator.index == *actuator)
-            {
-                selected
-                    .entry(lookup.clone())
-                    .or_default()
-                    .insert(device_actuator);
+        let mut expanded = Vec::new();
+        let mut counts = Vec::with_capacity(device_ids.len());
+        for id in device_ids {
+            let before = expanded.len();
+            match parse_selector(id)? {
+                Some(selector) => expanded.extend(selector.resolve(&cache)),
+                None => expanded.push(id.clone()),
             }
+            counts.push(expanded.len() - before);
         }
 
-        let mut resolved = Vec::with_capacity(parsed.len());
-        for (raw, lookup, actuator) in parsed {
-            let Some(device) = cache.get(&lookup) else {
-                resolved.push(raw);
-                continue;
-            };
-
-            if device.actuators.is_empty() {
-                resolved.push(raw);
-                continue;
-            }
-
-            match actuator {
-                Some(actuator) => {
-                    if !device
-                        .actuators
-                        .iter()
-                        .any(|device_actuator| device_actuator.index == actuator)
-                    {
-                        resolved.push(raw);
-                        continue;
-                    }
-                    resolved.push(format_device_id(&lookup, Some(actuator)));
-                }
-                None => {
-                    let chosen = choose_actuator(
-                        &device.actuators,
-                        Some(selected.entry(lookup.clone()).or_default()),
-                    );
-                    debug_assert!(
-                        chosen.is_some(),
-                        "choose_actuator returned None for non-empty device actuators in device id '{raw}'"
-                    );
-                    let chosen = chosen.unwrap_or_else(|| device.actuators[0]);
-                    selected.get_mut(&lookup).unwrap().insert(chosen);
-                    resolved.push(format_device_id(&lookup, Some(chosen.index)));
-                }
-            }
-        }
-
-        Ok(resolved)
+        let mut resolved = resolve_explicit_device_ids(&cache, &expanded)?.into_iter();
+        Ok(counts
+            .into_iter()
+            .map(|count| resolved.by_ref().take(count).collect())
+            .collect())
     }
 
     fn send_event(&self, device_id: String, event: &Event) {
@@ -681,6 +646,7 @@ fn device_info_from_client_device(device: &ButtplugClientDevice) -> DeviceInfo {
         .collect();
     DeviceInfo {
         device_index: device.index(),
+        name: device.name().clone(),
         actuators,
     }
 }
@@ -720,6 +686,7 @@ async fn connection_manager(
                 resync_device_cache(&device_cache, &client);
                 let _ = client_tx.send(Some(Arc::clone(&client)));
                 run_connected_session(&client, &device_cache, &config).await;
+                device_cache.lock().unwrap().clear();
                 let _ = client_tx.send(None);
                 log::warn!("buttplug backend: disconnected from {}", config.server);
             }
@@ -842,6 +809,166 @@ fn translate_event(kind: ActuatorKind, event: &Event) -> Option<ButtplugCommand>
         },
         ActuatorKind::Rotate => ButtplugCommand::Rotate { speed: magnitude },
     })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DeviceType {
+    Hardware,
+    Simulated,
+}
+
+impl DeviceType {
+    fn from_name(name: &str) -> Self {
+        if name.starts_with("Simulated ") {
+            Self::Simulated
+        } else {
+            Self::Hardware
+        }
+    }
+}
+
+struct DeviceSelector {
+    all: bool,
+    device_type: Option<DeviceType>,
+    actuator: usize,
+}
+
+impl DeviceSelector {
+    fn resolve(&self, cache: &DeviceCache) -> Vec<String> {
+        let mut candidates: Vec<_> = cache
+            .iter()
+            .filter_map(|(lookup, device)| {
+                if !matches!(lookup, DeviceLookup::ByIndex(_)) {
+                    return None;
+                }
+                let device_type = DeviceType::from_name(&device.name);
+                if self
+                    .device_type
+                    .is_some_and(|required| required != device_type)
+                {
+                    return None;
+                }
+                let actuator = device.actuators.get(self.actuator)?;
+                Some((
+                    (device_type, device.name.as_str(), device.device_index),
+                    lookup,
+                    actuator.index,
+                ))
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|&(key, _, _)| key);
+        if !self.all {
+            candidates.truncate(1);
+        }
+        candidates
+            .into_iter()
+            .map(|(_, lookup, index)| format_device_id(lookup, Some(index)))
+            .collect()
+    }
+}
+
+fn parse_selector(id: &str) -> Result<Option<DeviceSelector>> {
+    let mut parts = id.split('/').peekable();
+    let all = match parts.peek().copied() {
+        Some("any" | "all") => parts.next() == Some("all"),
+        Some("hardware" | "simulated") => false,
+        _ => return Ok(None),
+    };
+
+    let device_type = match parts.peek().copied() {
+        Some("hardware") => Some(DeviceType::Hardware),
+        Some("simulated") => Some(DeviceType::Simulated),
+        _ => None,
+    };
+    if device_type.is_some() {
+        parts.next();
+    }
+
+    let actuator = match parts.next() {
+        Some(index) => index
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid actuator position in device selector '{id}'"))?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        bail!("invalid device selector '{id}'");
+    }
+
+    Ok(Some(DeviceSelector {
+        all,
+        device_type,
+        actuator,
+    }))
+}
+
+fn resolve_explicit_device_ids(cache: &DeviceCache, device_ids: &[String]) -> Result<Vec<String>> {
+    let parsed: Vec<(String, DeviceLookup, Option<u32>)> = device_ids
+        .iter()
+        .map(|device_id| {
+            parse_device_id(device_id)
+                .map(|(lookup, actuator)| (device_id.clone(), lookup, actuator))
+        })
+        .collect::<Result<_>>()?;
+
+    let mut selected: HashMap<DeviceLookup, HashSet<Actuator>> = HashMap::new();
+
+    for (_, lookup, actuator) in &parsed {
+        if let Some(actuator) = actuator
+            && let Some(device) = cache.get(lookup)
+            && let Some(device_actuator) = device
+                .actuators
+                .iter()
+                .copied()
+                .find(|device_actuator| device_actuator.index == *actuator)
+        {
+            selected
+                .entry(lookup.clone())
+                .or_default()
+                .insert(device_actuator);
+        }
+    }
+
+    let mut resolved = Vec::with_capacity(parsed.len());
+    for (raw, lookup, actuator) in parsed {
+        let Some(device) = cache.get(&lookup) else {
+            resolved.push(raw);
+            continue;
+        };
+
+        if device.actuators.is_empty() {
+            resolved.push(raw);
+            continue;
+        }
+
+        match actuator {
+            Some(actuator) => {
+                if !device
+                    .actuators
+                    .iter()
+                    .any(|device_actuator| device_actuator.index == actuator)
+                {
+                    resolved.push(raw);
+                    continue;
+                }
+                resolved.push(format_device_id(&lookup, Some(actuator)));
+            }
+            None => {
+                let chosen = choose_actuator(
+                    &device.actuators,
+                    Some(selected.entry(lookup.clone()).or_default()),
+                );
+                debug_assert!(
+                    chosen.is_some(),
+                    "choose_actuator returned None for non-empty device actuators in device id '{raw}'"
+                );
+                let chosen = chosen.unwrap_or_else(|| device.actuators[0]);
+                selected.get_mut(&lookup).unwrap().insert(chosen);
+                resolved.push(format_device_id(&lookup, Some(chosen.index)));
+            }
+        }
+    }
+
+    Ok(resolved)
 }
 
 fn parse_device_id(device_id: &str) -> Result<(DeviceLookup, Option<u32>)> {
@@ -1007,7 +1134,7 @@ fn hex_digit(value: u8) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use buttplug_core::message::OutputCommand;
+    use buttplug_core::message::{OutputCommand, OutputValue};
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, mpsc as std_mpsc};
     use std::time::Duration;
@@ -1082,6 +1209,73 @@ mod tests {
             backend.list_devices().unwrap(),
             DeviceList::Anything
         ));
+    }
+
+    #[test]
+    fn target_resolution_rejects_invalid_explicit_addresses() {
+        let backend = ButtplugBackend::new(ButtplugConfig::default());
+        let error = backend
+            .resolve_device_targets(&["Edge/no".into()])
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid actuator index"));
+    }
+
+    #[test]
+    fn selectors_filter_then_order_connected_devices() {
+        let backend = ButtplugBackend::new(ButtplugConfig::default());
+        for (index, name, count) in [
+            (0, "Alpha", 1),
+            (1, "Zulu", 2),
+            (2, "Beta", 2),
+            (3, "Simulated Alpha", 2),
+            (4, "Beta", 2),
+            (5, "Empty", 0),
+        ] {
+            backend.seed_device_aliases(
+                vec![
+                    DeviceLookup::ByIndex(index),
+                    DeviceLookup::ByName(name.into()),
+                ],
+                index,
+                vec![ActuatorKind::Vibrate; count],
+            );
+        }
+
+        for (selector, expected) in [
+            ("any", vec!["0/0"]),
+            ("any/hardware", vec!["0/0"]),
+            ("any/simulated/1", vec!["3/1"]),
+            ("all", vec!["0/0", "2/0", "4/0", "1/0", "3/0"]),
+            ("all/hardware/1", vec!["2/1", "4/1", "1/1"]),
+            ("hardware/1", vec!["2/1"]),
+            ("any/simulated/2", vec![]),
+        ] {
+            assert_eq!(
+                backend
+                    .resolve_device_targets(&[selector.to_owned()])
+                    .unwrap(),
+                vec![expected],
+                "{selector}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_device_accepts_selectors() {
+        let backend = ButtplugBackend::new(ButtplugConfig::default());
+        for selector in [
+            "any",
+            "any/hardware",
+            "any/simulated/1",
+            "all",
+            "all/hardware/1",
+            "hardware/1",
+        ] {
+            backend.validate_device(selector).unwrap();
+        }
+        for invalid in ["any/unknown", "all/hardware/no", "all/hardware/1/2"] {
+            assert!(backend.validate_device(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]
@@ -1492,6 +1686,10 @@ mod tests {
         assert_eq!(telemetry.dropped_unknown_device, 0);
     }
 
+    fn vibrate_output(value: i32) -> OutputCommand {
+        OutputCommand::Vibrate(OutputValue::new(value))
+    }
+
     #[tokio::test]
     async fn plays_all_builtin_gestures_through_mock_server() {
         let mut server = buttplug_mock_server::start().await;
@@ -1529,7 +1727,7 @@ mod tests {
             let device_count =
                 usize::from(gesture.iter().map(|event| event.device).max().unwrap()) + 1;
             let devices: Vec<_> = (0..device_count)
-                .map(|index| format!("buttplug/0/{index}"))
+                .map(|index| crate::config::DeviceChannel::Address(format!("buttplug/0/{index}")))
                 .collect();
 
             let mut expected = vec![std::collections::VecDeque::new(); device_count];
@@ -1550,13 +1748,14 @@ mod tests {
             let command_count: usize = expected.iter().map(|commands| commands.len()).sum();
             let mut seen = vec![false; device_count];
             for _ in 0..command_count {
-                let (index, output) =
+                let (device, index, output) =
                     tokio::time::timeout(Duration::from_secs(2), server.output_cmds.recv())
                         .await
                         .unwrap_or_else(|_| {
                             panic!("{name}: timed out waiting for an actuator command")
                         })
                         .expect("output_cmds channel should not close");
+                assert_eq!(device, 0, "{name}: expected an explicit device target");
                 let index = index as usize;
                 let (magnitude, elapsed) = expected[index]
                     .pop_front()
@@ -1579,6 +1778,42 @@ mod tests {
                 seen[index] = true;
             }
         }
+
+        let grouped_channels: Vec<crate::config::DeviceChannel> = serde_yaml::from_str(
+            r#"
+- all:
+  - buttplug/Test%20Vibrator/0
+  - buttplug/Test%20Vibrator/1
+- buttplug/any/simulated
+"#,
+        )
+        .unwrap();
+        let crossfade = crate::gestures::CROSSFADE_MEDIUM;
+        crate::dispatch_rule(&backends, &grouped_channels, crossfade).unwrap();
+        let mut steps_by_actuator: HashMap<_, Vec<_>> = HashMap::new();
+        let command_count = crossfade.len() + crossfade.len() / 2 + 1;
+        for _ in 0..command_count {
+            let (device, feature, output) =
+                tokio::time::timeout(Duration::from_secs(3), server.output_cmds.recv())
+                    .await
+                    .expect("grouped crossfade should reach all three actuators")
+                    .expect("output_cmds channel should not close");
+            steps_by_actuator
+                .entry((device, feature))
+                .or_default()
+                .push(output);
+        }
+        let commands = |channel| {
+            crossfade
+                .iter()
+                .filter(move |event| event.device == channel)
+                .map(|event| vibrate_output((f64::from(event.magnitude) * 20.0).ceil() as i32))
+        };
+        let first_channel: Vec<_> = commands(0).collect();
+        let second_channel: Vec<_> = commands(1).chain([vibrate_output(0)]).collect();
+        assert_eq!(steps_by_actuator[&(0, 0)], first_channel);
+        assert_eq!(steps_by_actuator[&(0, 1)], first_channel);
+        assert_eq!(steps_by_actuator[&(1, 0)], second_channel);
 
         tokio::task::spawn_blocking(move || backends["buttplug"].teardown())
             .await

@@ -19,6 +19,13 @@ pub trait Backend: Send + Sync {
 
     fn list_devices(&self) -> anyhow::Result<DeviceList>;
     fn resolve_device_ids(&self, device_ids: &[String]) -> anyhow::Result<Vec<String>>;
+    fn resolve_device_targets(&self, device_ids: &[String]) -> anyhow::Result<Vec<Vec<String>>> {
+        Ok(self
+            .resolve_device_ids(device_ids)?
+            .into_iter()
+            .map(|id| vec![id])
+            .collect())
+    }
     fn send_event(&self, device_id: String, event: &Event);
 }
 

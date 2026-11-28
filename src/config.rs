@@ -19,7 +19,10 @@ impl Config {
             if devices.is_empty() {
                 bail!("rule has empty devices list");
             }
-            for addr in devices {
+            if devices.iter().any(|channel| channel.addresses().is_empty()) {
+                bail!("rule has empty device group");
+            }
+            for addr in rule.device_spec.addresses() {
                 let backend_name = addr.split_once('/').context("device must be BACKEND/ID")?.0;
                 if !backend::is_known(backend_name) {
                     bail!("unknown backend '{}' in device '{}'", backend_name, addr);
@@ -168,16 +171,42 @@ pub struct Rule {
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum DeviceSpec {
-    One { device: String },
-    Many { devices: Vec<String> },
+    One { device: DeviceChannel },
+    Many { devices: Vec<DeviceChannel> },
 }
 
 impl DeviceSpec {
-    pub fn as_slice(&self) -> &[String] {
+    pub fn as_slice(&self) -> &[DeviceChannel] {
         match self {
             DeviceSpec::One { device } => std::slice::from_ref(device),
             DeviceSpec::Many { devices } => devices,
         }
+    }
+
+    pub fn addresses(&self) -> impl Iterator<Item = &String> {
+        self.as_slice().iter().flat_map(DeviceChannel::addresses)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum DeviceChannel {
+    Address(String),
+    All { all: Vec<String> },
+}
+
+impl DeviceChannel {
+    pub fn addresses(&self) -> &[String] {
+        match self {
+            Self::Address(address) => std::slice::from_ref(address),
+            Self::All { all } => all,
+        }
+    }
+}
+
+impl From<&str> for DeviceChannel {
+    fn from(address: &str) -> Self {
+        Self::Address(address.to_owned())
     }
 }
 
@@ -271,6 +300,34 @@ fn one() -> f32 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn rejects_empty_device_groups() {
+        let mut rule = rule("buttplug/any", "pulse_short", 1.0, 1.0);
+        rule.device_spec = DeviceSpec::Many {
+            devices: vec![DeviceChannel::All { all: vec![] }],
+        };
+        let error = cfg(vec![rule]).validate().unwrap_err();
+        assert!(error.to_string().contains("empty device group"));
+    }
+
+    #[test]
+    fn grouped_devices_count_as_one_gesture_channel() {
+        let rule: Rule = serde_yaml::from_str(
+            r#"
+filter: {}
+gesture:
+  name: crossfade_medium
+devices:
+  - all:
+    - buttplug/Lovense%20Edge%202/0
+    - buttplug/Lovense%20Edge%202/1
+  - buttplug/any/simulated
+"#,
+        )
+        .unwrap();
+        cfg(vec![rule]).validate().unwrap();
+    }
 
     fn rule(device: &str, gesture: &str, speed: f32, scale: f32) -> Rule {
         Rule {

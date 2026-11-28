@@ -73,6 +73,39 @@ A device is addressed as `BACKEND/ID`, e.g. `stdout/0` or
 `buttplug/Lovense Edge/0`. The backend name is the part before the first
 `/`; the remainder is passed through to that backend.
 
+Buttplug selectors are evaluated against the connected devices when a rule
+fires. `any` chooses one device and `all` chooses every match.
+
+| Address | Targets |
+| --- | --- |
+| `buttplug/any` | The first eligible device's first actuator |
+| `buttplug/any/hardware` | The first hardware device's first actuator |
+| `buttplug/any/simulated/1` | The first eligible simulated device's second actuator |
+| `buttplug/all` | Every eligible device's first actuator |
+| `buttplug/all/hardware/1` | The second actuator of every eligible hardware device |
+
+Selector positions are zero-based, ordered by Intiface feature index among
+the device's usable actuators. Devices without the requested actuator are
+skipped. The bridge treats names starting with `Simulated ` as simulated.
+Eligible devices sort by type (hardware first), name, then device index.
+`buttplug/hardware/1` is shorthand for `buttplug/any/hardware/1`.
+A selector with no matches sends no output.
+
+Each entry in `devices:` is one gesture channel. Use an `all:` group to
+send a channel to several explicit addresses or selectors. This rule sends
+the first crossfade channel to both Edge actuators and the second channel
+to a simulated device.
+
+```yaml
+gesture:
+  name: crossfade_medium
+devices:
+  - all:
+      - "buttplug/Lovense%20Edge%202/0"
+      - "buttplug/Lovense%20Edge%202/1"
+  - "buttplug/any/simulated"
+```
+
 ### Backends
 
 - `buttplug` — connects to an Intiface/buttplug server over WebSocket; the only backend intended for real hardware; configured via the `buttplug:` section.

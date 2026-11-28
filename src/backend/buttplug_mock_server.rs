@@ -27,7 +27,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub struct MockButtplugServer {
     pub addr: SocketAddr,
-    pub output_cmds: mpsc::UnboundedReceiver<(u32, OutputCommand)>,
+    pub output_cmds: mpsc::UnboundedReceiver<(u32, u32, OutputCommand)>,
     task: JoinHandle<()>,
 }
 
@@ -37,7 +37,7 @@ impl MockButtplugServer {
     }
 }
 
-fn fake_vibrator_device_list() -> DeviceListV4 {
+fn mock_device_list() -> DeviceListV4 {
     let output = SmallVecEnumMap::from(vec![DeviceFeatureOutput::Vibrate(
         DeviceFeatureOutputValueProperties::new(RangeInclusive::new(0, 20)),
     )]);
@@ -54,7 +54,10 @@ fn fake_vibrator_device_list() -> DeviceListV4 {
         );
     }
     let info = DeviceMessageInfoV4::new(0, "Test Vibrator", &None, 0, &features);
-    DeviceListV4::new(vec![info])
+    let simulated_features = features.into_iter().take(1).collect();
+    let simulated =
+        DeviceMessageInfoV4::new(1, "Simulated Vibrator", &None, 0, &simulated_features);
+    DeviceListV4::new(vec![info, simulated])
 }
 
 pub async fn start() -> MockButtplugServer {
@@ -102,12 +105,16 @@ async fn start_with_listener(listener: TcpListener) -> MockButtplugServer {
                         )));
                     }
                     ButtplugClientMessageV4::RequestDeviceList(_) => {
-                        let mut list = fake_vibrator_device_list();
+                        let mut list = mock_device_list();
                         list.set_id(id);
                         responses.push(ButtplugServerMessageV4::DeviceList(list));
                     }
                     ButtplugClientMessageV4::OutputCmd(cmd) => {
-                        let _ = output_tx.send((cmd.feature_index(), cmd.command()));
+                        let _ = output_tx.send((
+                            cmd.device_index(),
+                            cmd.feature_index(),
+                            cmd.command(),
+                        ));
                         responses.push(ButtplugServerMessageV4::Ok(OkV0::new(id)));
                     }
                     _ => {
