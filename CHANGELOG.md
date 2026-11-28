@@ -1,3 +1,10 @@
+# [1.3.0](https://github.com/madrigal-eschat/dev-events-haptics-bridge/compare/v1.2.1...v1.3.0) (2026-11-28)
+
+
+### Features
+
+* **buttplug:** support device selectors and grouped channels ([9a9c54a](https://github.com/madrigal-eschat/dev-events-haptics-bridge/commit/9a9c54aeae2c94aa7bf6d9a3fc55ca4d85553c7e))
+
 ## [1.2.1](https://github.com/madrigal-eschat/dev-events-haptics-bridge/compare/v1.2.0...v1.2.1) (2026-11-25)
 
 
