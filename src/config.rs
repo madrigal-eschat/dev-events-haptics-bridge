@@ -2,6 +2,8 @@ use crate::{backend, event::CloudEvent, gestures};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::PathBuf;
 
 #[derive(Debug, Deserialize)]
 pub struct Config {
@@ -294,6 +296,32 @@ pub struct GestureConfig {
 
 fn one() -> f32 {
     1.0
+}
+
+/// Default config location relative to the config base directory:
+/// `$XDG_CONFIG_HOME/dev-events/haptics-bridge.yaml`, else
+/// `$HOME/.config/dev-events/haptics-bridge.yaml`.
+const DEFAULT_CONFIG_RELATIVE: &str = "dev-events/haptics-bridge.yaml";
+
+/// Picks the config file path: an explicit path wins; otherwise the default
+/// location under `xdg_config_home` (ignored when empty or relative, per the
+/// XDG Base Directory spec) or `home/.config`.
+pub fn resolve_config_path(
+    explicit: Option<OsString>,
+    xdg_config_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return Ok(PathBuf::from(path));
+    }
+    let base = match xdg_config_home.map(PathBuf::from) {
+        Some(xdg) if xdg.is_absolute() => xdg,
+        _ => home
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join(".config"))
+            .context("no config file given and neither XDG_CONFIG_HOME nor HOME is set")?,
+    };
+    Ok(base.join(DEFAULT_CONFIG_RELATIVE))
 }
 
 #[cfg(test)]
@@ -837,5 +865,53 @@ rules: []
         // This is what backend/mod.rs does: unwrap_or_default() when http is None
         let bind = cfg.http.clone().unwrap_or_default().bind;
         assert_eq!(bind, "127.0.0.1:8080");
+    }
+
+    #[test]
+    fn explicit_config_path_wins_over_default_location() {
+        let path = resolve_config_path(
+            Some("/etc/haptics.yaml".into()),
+            Some("/xdg".into()),
+            Some("/home/me".into()),
+        )
+        .unwrap();
+        assert_eq!(path, std::path::PathBuf::from("/etc/haptics.yaml"));
+    }
+
+    #[test]
+    fn default_config_path_uses_xdg_config_home_when_set() {
+        let path = resolve_config_path(None, Some("/xdg".into()), Some("/home/me".into())).unwrap();
+        assert_eq!(
+            path,
+            std::path::PathBuf::from("/xdg/dev-events/haptics-bridge.yaml")
+        );
+    }
+
+    #[test]
+    fn default_config_path_falls_back_to_home_dot_config() {
+        let path = resolve_config_path(None, None, Some("/home/me".into())).unwrap();
+        assert_eq!(
+            path,
+            std::path::PathBuf::from("/home/me/.config/dev-events/haptics-bridge.yaml")
+        );
+    }
+
+    #[test]
+    fn default_config_path_ignores_empty_or_relative_xdg_config_home() {
+        for xdg in ["", "relative/dir"] {
+            let path =
+                resolve_config_path(None, Some(xdg.into()), Some("/home/me".into())).unwrap();
+            assert_eq!(
+                path,
+                std::path::PathBuf::from("/home/me/.config/dev-events/haptics-bridge.yaml"),
+                "XDG_CONFIG_HOME={xdg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_config_path_errors_without_xdg_config_home_or_home() {
+        let err = resolve_config_path(None, None, None).unwrap_err();
+        assert!(err.to_string().contains("HOME"), "{err}");
     }
 }
