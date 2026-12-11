@@ -1,3 +1,10 @@
+# [1.4.0](https://github.com/madrigal-eschat/dev-events-haptics-bridge/compare/v1.3.0...v1.4.0) (2026-12-11)
+
+
+### Features
+
+* default config path under ~/.config/dev-events ([3d90b91](https://github.com/madrigal-eschat/dev-events-haptics-bridge/commit/3d90b91814c0491bc745421af88c43856479d3a3))
+
 # [1.3.0](https://github.com/madrigal-eschat/dev-events-haptics-bridge/compare/v1.2.1...v1.3.0) (2026-11-28)
 
 
