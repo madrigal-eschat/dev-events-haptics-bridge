@@ -16,12 +16,26 @@ use gestures::{lookup, scale};
 async fn main() -> Result<()> {
     env_logger::init();
 
-    let config_path = std::env::args()
-        .nth(1)
-        .context("usage: haptics <config.yaml>")?;
-    log::debug!("reading config from {config_path}");
-    let config_str = std::fs::read_to_string(&config_path)
-        .with_context(|| format!("failed to read {config_path}"))?;
+    let explicit_path = std::env::args_os().nth(1);
+    let using_default = explicit_path.is_none();
+    let config_path = config::resolve_config_path(
+        explicit_path,
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+    .context("usage: haptics [config.yaml]")?;
+    log::debug!("reading config from {}", config_path.display());
+    let config_str = std::fs::read_to_string(&config_path).with_context(|| {
+        if using_default {
+            format!(
+                "no config file given and default config {} could not be read \
+                 (usage: haptics [config.yaml])",
+                config_path.display()
+            )
+        } else {
+            format!("failed to read {}", config_path.display())
+        }
+    })?;
     log::debug!("parsing config ({} bytes)", config_str.len());
     let config: Config = serde_yaml::from_str(&config_str).context("failed to parse config")?;
 
@@ -42,7 +56,11 @@ async fn main() -> Result<()> {
     );
     log::info!("subscribing to topics: {:?}", config.topics);
 
-    log::info!("loaded {} rule(s) from {config_path}", config.rules.len());
+    log::info!(
+        "loaded {} rule(s) from {}",
+        config.rules.len(),
+        config_path.display()
+    );
     for (index, rule) in config.rules.iter().enumerate() {
         log::info!(
             "rule[{index}]: filter={:?} gesture={:?} devices={:?}",

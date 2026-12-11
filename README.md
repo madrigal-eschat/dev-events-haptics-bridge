@@ -19,14 +19,21 @@ Binary is output at `target/release/haptics`.
 ## Running
 
 ```bash
-haptics <config.yaml>
+haptics [config.yaml]
 ```
 
-`RUST_LOG` controls log verbosity (via `env_logger`), e.g. `RUST_LOG=debug haptics config.yaml`.
+With no argument, `haptics` reads its config from the default location,
+`$XDG_CONFIG_HOME/dev-events/haptics-bridge.yaml`, or
+`~/.config/dev-events/haptics-bridge.yaml` when `XDG_CONFIG_HOME` is unset.
+A path given on the command line always wins. If no path is given and the
+default file is missing, `haptics` exits with an error naming the path it tried.
+
+`RUST_LOG` controls log verbosity (via `env_logger`), e.g. `RUST_LOG=debug haptics`.
 
 ## Config
 
 ```yaml
+# ~/.config/dev-events/haptics-bridge.yaml
 broker:
   host: localhost
   port: 1883          # optional, default 1883
