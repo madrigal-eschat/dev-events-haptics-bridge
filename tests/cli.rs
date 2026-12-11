@@ -117,3 +117,47 @@ fn startup_without_args_reads_default_config_under_xdg_config_home() {
             .contains("invalid actuator position in device selector 'all/hardware/no'")
     );
 }
+
+#[test]
+fn startup_with_missing_explicit_config_names_the_path() {
+    let dir = scratch_dir("missing-explicit");
+    let path = dir.join("absent.yaml");
+
+    let output = haptics_without_args(&dir).arg(&path).output();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let output = output.unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected = format!("failed to read {}", path.display());
+    assert!(
+        stderr.contains(&expected),
+        "stderr lacked {expected:?}: {stderr}"
+    );
+    assert!(
+        !stderr.contains("no config file given"),
+        "explicit path reported as default: {stderr}"
+    );
+}
+
+#[test]
+fn startup_logs_rule_count_and_config_path() {
+    let dir = scratch_dir("log-rules");
+    let path = dir.join("config.yaml");
+    std::fs::write(&path, INVALID_GROUP_CONFIG).unwrap();
+
+    let output = haptics_without_args(&dir)
+        .arg(&path)
+        .env("RUST_LOG", "info")
+        .output();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let output = output.unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected = format!("loaded 1 rule(s) from {}", path.display());
+    assert!(
+        stderr.contains(&expected),
+        "stderr lacked {expected:?}: {stderr}"
+    );
+}
